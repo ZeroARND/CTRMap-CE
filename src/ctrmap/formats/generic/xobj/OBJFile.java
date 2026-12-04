@@ -264,6 +264,11 @@ public class OBJFile {
 		int uvOff = 1;
 
 		for (Mesh mesh : meshes) {
+			Material mirMat = settings.BAKE_MIRROR ? OBJMirrorUnwrap.resolveMaterial(mesh, mtllib) : null;
+			boolean mirU = OBJMirrorUnwrap.isMirrorU(mirMat);
+			boolean mirV = OBJMirrorUnwrap.isMirrorV(mirMat);
+			float[] uvXf = OBJMirrorUnwrap.getUVTransform(mirMat);
+
 			Skeleton refSkl = mesh.parentModel.skeleton;
 			Mesh triOrQuad = PrimitiveConverter.getTriOrQuadMesh(mesh);
 			if (mesh.skinningType == Mesh.SkinningType.RIGID) {
@@ -296,28 +301,66 @@ public class OBJFile {
 			out.print("o ");
 			out.println(mesh.name);
 
-			for (Vertex vtx : mesh.vertices) {
+			//Bake mirrored texture wrapping into the geometry (split + fold UVs), textures stay unchanged
+			OBJMirrorUnwrap.BakedMesh baked = null;
+			if ((mirU || mirV) && mesh.hasUV(0) && stride >= 3) {
+				baked = OBJMirrorUnwrap.bake(mesh, mirU, mirV, uvXf);
+			}
+
+			List<Vertex> vl = new ArrayList<>();
+			List<int[]> faces = new ArrayList<>();
+			if (baked != null) {
+				vl.addAll(baked.vertices);
+				faces.addAll(baked.faces);
+			} else {
+				vl.addAll(mesh.vertices);
+				int faceCount = mesh.getVertexCount() / stride;
+				for (int faceIndex = 0; faceIndex < faceCount; faceIndex++) {
+					int[] fc = new int[stride];
+					for (int i = 0; i < stride; i++) {
+						int off = faceIndex * stride + i;
+						fc[i] = mesh.useIBO ? mesh.indices.get(off) : off;
+					}
+					faces.add(fc);
+				}
+			}
+
+			for (Vertex vtx : vl) {
 				out.print("v ");
 				out.println(getVec3Str(vtx.position));
 			}
 
 			if (mesh.hasNormal) {
-				for (Vertex vtx : mesh.vertices) {
+				for (Vertex vtx : vl) {
 					out.print("vn ");
 					out.println(getVec3Str(vtx.normal));
 				}
 			}
 
+			int uvCount = 0;
 			if (mesh.hasUV(0)) {
-				for (Vertex vtx : mesh.vertices) {
-					out.print("vt ");
-					out.println(getVec2Str(vtx.uv[0]));
+				if (baked != null) {
+					//one vt per face corner, so faces sharing a position can use different folded UVs
+					for (float[][] faceUV : baked.faceUVs) {
+						for (float[] uv : faceUV) {
+							out.print("vt ");
+							out.println(uv[0] + " " + uv[1]);
+							uvCount++;
+						}
+					}
+				} else {
+					for (Vertex vtx : vl) {
+						out.print("vt ");
+						float[] tuv = OBJMirrorUnwrap.applyUVTransform(uvXf, vtx.uv[0].x, vtx.uv[0].y);
+						out.println(tuv[0] + " " + tuv[1]);
+						uvCount++;
+					}
 				}
 			}
 
 			if (settings.VCOL_ENABLE) {
 				if (mesh.hasColor) {
-					for (Vertex vtx : mesh.vertices) {
+					for (Vertex vtx : vl) {
 						out.print(settings.VCOL_TRIFINDO ? "c " : "vc ");
 						if (settings.VCOL_TRIFINDO) {
 							out.println(getVec3Str(vtx.color.toVector4().toVec3()));
@@ -327,7 +370,7 @@ public class OBJFile {
 					}
 				} else {
 					if (!settings.VCOL_TRIFINDO) {
-						for (Vertex vtx : mesh.vertices) {
+						for (Vertex vtx : vl) {
 							out.print("vc ");
 							out.println(getVec4Str(RGBA.WHITE.toVector4()));
 						}
@@ -340,19 +383,17 @@ public class OBJFile {
 
 			boolean writeExtraVCol = settings.VCOL_ENABLE && settings.VCOL_TRIFINDO;
 
-			int faceCount = mesh.getVertexCount() / stride;
-
-			for (int faceIndex = 0; faceIndex < faceCount; faceIndex++) {
+			int cornerIndex = 0;
+			for (int[] face : faces) {
 				out.print("f ");
-				int faceVtxOffset = faceIndex * stride;
-				for (int facePointIndex = 0; facePointIndex < stride; facePointIndex++) {
-					int val = mesh.useIBO ? mesh.indices.get(faceVtxOffset + facePointIndex) : faceVtxOffset + facePointIndex;
+				for (int facePointIndex = 0; facePointIndex < face.length; facePointIndex++) {
+					int val = face[facePointIndex];
 
 					out.print(val + vtxOff);
 
 					if (mesh.hasUV(0)) {
 						out.print("/");
-						out.print(val + uvOff);
+						out.print((baked != null ? cornerIndex : val) + uvOff);
 					} else if (mesh.hasNormal || mesh.hasColor) {
 						out.print("/");
 					}
@@ -369,24 +410,23 @@ public class OBJFile {
 						out.print(val + colOff);
 					}
 
-					if (facePointIndex < stride - 1) {
+					if (facePointIndex < face.length - 1) {
 						out.print(" ");
 					}
+					cornerIndex++;
 				}
 
 				out.println();
 			}
 
-			vtxOff += mesh.vertices.size();
+			vtxOff += vl.size();
 			if (mesh.hasColor) {
-				colOff += mesh.vertices.size();
+				colOff += vl.size();
 			}
 			if (mesh.hasNormal) {
-				nrmOff += mesh.vertices.size();
+				nrmOff += vl.size();
 			}
-			if (mesh.hasUV(0)) {
-				uvOff += mesh.vertices.size();
-			}
+			uvOff += uvCount;
 		}
 
 		out.close();
